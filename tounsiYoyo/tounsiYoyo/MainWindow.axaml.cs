@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private const string MqttPassword = "321";
     private const string MqttTimeTopic = "umddcmid3b/time";
     private const string MqttLogTopic = "umddcmid3b/log";
+    private const string MqttCoopTopic = "umddcmid3b/coop";
 
     private readonly TextBlock BusinessName = new();
     private readonly Image BusinessLogo = new();
@@ -48,7 +49,8 @@ public partial class MainWindow : Window
             Environment.GetEnvironmentVariable("MQTT_TIME_TOPIC") ?? MqttTimeTopic,
             Environment.GetEnvironmentVariable("MQTT_USERNAME") ?? MqttUsername,
             Environment.GetEnvironmentVariable("MQTT_PASSWORD") ?? MqttPassword,
-            logTopic: Environment.GetEnvironmentVariable("MQTT_LOG_TOPIC") ?? MqttLogTopic);
+            logTopic: Environment.GetEnvironmentVariable("MQTT_LOG_TOPIC") ?? MqttLogTopic,
+            coopTopic: Environment.GetEnvironmentVariable("MQTT_COOP_TOPIC") ?? MqttCoopTopic);
         _viewModel = new MainWindowViewModel(mqttTimeService);
         DataContext = _viewModel;
         _viewModel.PropertyChanged += (_, eventArgs) =>
@@ -148,10 +150,18 @@ public partial class MainWindow : Window
             Spacing = 8,
             Children = { MqttConnectButton, MqttDisconnectButton, MqttStatusBanner }
         };
+        TextBlock coopStatusMessage = new TextBlock
+        {
+            Foreground = Brushes.Black,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap
+        };
+        coopStatusMessage.Bind(TextBlock.TextProperty, new Binding(nameof(MainWindowViewModel.CoopStatus)));
+
         StackPanel timeAndMqttPanel = new StackPanel
         {
             Spacing = 8,
-            Children = { timePanel, mqttButtons }
+            Children = { timePanel, mqttButtons, coopStatusMessage }
         };
         Grid.SetColumn(timeAndMqttPanel, 0);
         Grid.SetRow(timeAndMqttPanel, 9);
@@ -268,6 +278,7 @@ public partial class MainWindow : Window
             _business = data;
             _viewModel.BusinessId = data.ID;
             _viewModel.BusinessName = data.Name;
+            _viewModel.Business = data;
 
             BusinessName.Text = data.Name;
             BusinessID.Text = $"ID : {data.ID}";

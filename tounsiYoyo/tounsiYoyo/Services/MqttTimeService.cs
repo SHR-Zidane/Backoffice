@@ -1,11 +1,14 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Unicode;
 using Json.Schema;
 using MQTTnet;
+using MQTTnet.Protocol;
 
 namespace tounsiYoyo.Services;
 
@@ -17,8 +20,22 @@ public sealed class MqttTimeService : IAsyncDisposable
     private readonly string? _username;
     private readonly string? _password;
     private readonly string _logTopic;
+    private readonly string _coopTopic;
     private readonly JsonSchema _schema;
     private IMqttClient? _client;
+
+    // Requêtes envoyées à la coopérative en attente de réponse, indexées par l'id de leur enveloppe.
+    private readonly ConcurrentDictionary<string, PendingCoopRequest> _pendingCoopRequests = new();
+
+    private sealed record PendingCoopRequest(string From, string Command, TaskCompletionSource<CoopReply> Completion);
+
+    /// <summary>Réponse de SERV-Coop à une commande.</summary>
+    public sealed record CoopReply(bool IsOk, string? Message);
+
+    public const string CoopNodeName = "SERV-coop";
+
+    /// <summary>Préfixe du client id MQTT (l'Id de la BP) ; un guid est ajouté pour le rendre unique.</summary>
+    public string ClientIdPrefix { get; set; } = "tounsiYoyo";
 
     // Laisse les accents tels quels dans le JSON au lieu de les échapper en \uXXXX.
     private static readonly JsonSerializerOptions LogJsonOptions = new()
@@ -38,8 +55,11 @@ public sealed class MqttTimeService : IAsyncDisposable
         string? username = null,
         string? password = null,
         string? schemaPath = null,
-        string logTopic = "umddcmid3b/log")
+        string logTopic = "umddcmid3b/log",
+        string coopTopic = "umddcmid3b/coop")
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(coopTopic);
+        _coopTopic = coopTopic.Trim();
         ArgumentException.ThrowIfNullOrWhiteSpace(logTopic);
         _logTopic = logTopic.Trim();
         ArgumentException.ThrowIfNullOrWhiteSpace(brokerHost);
@@ -82,7 +102,8 @@ public sealed class MqttTimeService : IAsyncDisposable
         try
         {
             MqttClientOptionsBuilder optionsBuilder = new MqttClientOptionsBuilder()
-                .WithTcpServer(_brokerHost, _brokerPort);
+                .WithTcpServer(_brokerHost, _brokerPort)
+                .WithClientId($"{ClientIdPrefix}-{Guid.NewGuid():N}");
             if (!string.IsNullOrWhiteSpace(_username))
             {
                 optionsBuilder.WithCredentials(_username, _password);
@@ -90,6 +111,7 @@ public sealed class MqttTimeService : IAsyncDisposable
 
             await client.ConnectAsync(optionsBuilder.Build());
             await client.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic(_topic).Build());
+            await client.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic(_coopTopic).Build());
             StatusChanged?.Invoke($"Connecté et abonné à « {_topic} ».");
         }
         catch
@@ -155,9 +177,127 @@ public sealed class MqttTimeService : IAsyncDisposable
         await client.PublishAsync(message);
     }
 
+    /// <summary>
+    /// Construit une commande pour SERV-Coop (enveloppe de type « command », statut « pending »).
+    /// </summary>
+    public static string BuildCoopCommand(string id, string from, DateTimeOffset timestamp, string command, JsonObject args)
+    {
+        JsonObject envelope = new()
+        {
+            ["v"] = 1,
+            ["id"] = id,
+            ["from"] = from,
+            ["to"] = CoopNodeName,
+            ["ts"] = timestamp.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+            ["type"] = "command",
+            ["payload"] = new JsonObject
+            {
+                ["command"] = command,
+                ["status"] = "pending",
+                ["args"] = args,
+            },
+        };
+        return envelope.ToJsonString(LogJsonOptions);
+    }
+
+    /// <summary>
+    /// Envoie une commande à SERV-Coop et attend sa réponse (reliée par le champ « ref »).
+    /// </summary>
+    public async Task<CoopReply> SendCoopCommandAsync(string from, string command, JsonObject args, TimeSpan timeout)
+    {
+        IMqttClient? client = _client;
+        if (client is null || !client.IsConnected)
+        {
+            throw new InvalidOperationException("Client MQTT non connecté.");
+        }
+
+        string id = Guid.NewGuid().ToString();
+        string json = BuildCoopCommand(id, from, DateTimeOffset.UtcNow, command, args);
+
+        // Tout message émis doit respecter les schémas.
+        using (JsonDocument document = JsonDocument.Parse(json))
+        {
+            if (!CoopContracts.IsEnvelope(document.RootElement)
+                || !CoopContracts.IsCommand(document.RootElement.GetProperty("payload")))
+            {
+                throw new InvalidOperationException($"La commande « {command} » ne respecte pas les schémas envelope/command.");
+            }
+        }
+
+        TaskCompletionSource<CoopReply> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingCoopRequests[id] = new PendingCoopRequest(from, command, completion);
+        try
+        {
+            MqttApplicationMessage message = new MqttApplicationMessageBuilder()
+                .WithTopic(_coopTopic)
+                .WithPayload(json)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build();
+            await client.PublishAsync(message);
+            return await completion.Task.WaitAsync(timeout);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException($"Pas de réponse de la coopérative à « {command} ».");
+        }
+        finally
+        {
+            _pendingCoopRequests.TryRemove(id, out _);
+        }
+    }
+
+    private void HandleCoopMessage(string payload)
+    {
+        // Le topic transporte aussi nos propres requêtes et les échanges des autres BP.
+        if (_pendingCoopRequests.IsEmpty)
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(payload);
+            JsonElement envelope = document.RootElement;
+            if (!CoopContracts.IsEnvelope(envelope) || envelope.GetProperty("type").GetString() != "command")
+            {
+                return;
+            }
+
+            JsonElement command = envelope.GetProperty("payload");
+            if (!CoopContracts.IsCommand(command)
+                || !command.TryGetProperty("ref", out JsonElement reference)
+                || !_pendingCoopRequests.TryGetValue(reference.GetString()!, out PendingCoopRequest? pending))
+            {
+                return;
+            }
+
+            // On ne traite que la réponse de la coopérative adressée à notre BP pour cette requête.
+            string status = command.GetProperty("status").GetString()!;
+            if (status == "pending"
+                || !string.Equals(envelope.GetProperty("to").GetString(), pending.From, StringComparison.Ordinal)
+                || !string.Equals(envelope.GetProperty("from").GetString(), CoopNodeName, StringComparison.OrdinalIgnoreCase)
+                || command.GetProperty("command").GetString() != pending.Command + "Reply")
+            {
+                return;
+            }
+
+            string? message = command.TryGetProperty("message", out JsonElement m) ? m.GetString() : null;
+            pending.Completion.TrySetResult(new CoopReply(status == "ok", message));
+        }
+        catch (JsonException)
+        {
+            // Message illisible : ignoré.
+        }
+    }
+
     private Task HandleMqttMessageAsync(MqttApplicationMessageReceivedEventArgs eventArgs)
     {
         string payload = Encoding.UTF8.GetString(eventArgs.ApplicationMessage.Payload.ToArray());
+        if (eventArgs.ApplicationMessage.Topic == _coopTopic)
+        {
+            HandleCoopMessage(payload);
+            return Task.CompletedTask;
+        }
 
         try
         {

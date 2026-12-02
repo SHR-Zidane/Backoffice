@@ -23,6 +23,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Schémas UMDD (copies de doc/contracts du dépôt ETML-INF/UMDD), embarqués pour la validation -->
+    <None Remove="Contracts\*.schema.json" />
+    <EmbeddedResource Include="Contracts\*.schema.json"
+                      LogicalName="tounsiYoyo.Contracts.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Remove="Properties\Resources.resx" />
     <None Include="Properties\Resources.resx" />
   </ItemGroup>
