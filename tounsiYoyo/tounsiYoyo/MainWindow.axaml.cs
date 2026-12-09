@@ -22,20 +22,6 @@ public partial class MainWindow : Window
     private const string MqttLogTopic = "umddcmid3b/log";
     private const string MqttCoopTopic = "umddcmid3b/coop";
 
-    private readonly TextBlock BusinessName = new();
-    private readonly Image BusinessLogo = new();
-    private readonly TextBlock BusinessID = new();
-    private readonly TextBlock SpecialName = new();
-    private readonly Image SpecialLogo = new();
-    private readonly TextBlock SpecialID = new();
-    private readonly TextBlock SpecialPriceLabel = new();
-    private readonly NumericUpDown SpecialPrice = new();
-    private readonly Border StatusBanner = new();
-    private readonly TextBlock StatusMessage = new();
-    private readonly Button MqttConnectButton = new();
-    private readonly Button MqttDisconnectButton = new();
-    private readonly Border MqttStatusBanner = new();
-    private readonly TextBlock MqttStatusMessage = new();
     private readonly MainWindowViewModel _viewModel;
     private Business? _business;
     private string? _resolvedJsonPath;
@@ -59,8 +45,12 @@ public partial class MainWindow : Window
             {
                 UpdateMqttButtons();
             }
+            else if (eventArgs.PropertyName == nameof(MainWindowViewModel.ShopStatus))
+            {
+                UpdateShopPill();
+            }
         };
-        InitializeBackofficeUi();
+        Closed += async (_, _) => await _viewModel.DisposeAsync();
         LoadData();
     }
 
@@ -80,172 +70,19 @@ public partial class MainWindow : Window
         return port;
     }
 
-    private void InitializeBackofficeUi()
+    /// <summary>Pastille d'état de l'en-tête : ouvert (vert) ou fermé (rouge), en français et en arabe.</summary>
+    private void UpdateShopPill()
     {
-        Background = new SolidColorBrush(Color.Parse("#F0F0F0"));
-
-        Grid layout = new Grid
+        string status = _viewModel.ShopStatus;
+        if (string.IsNullOrEmpty(status))
         {
-            Margin = new Thickness(23),
-            ColumnDefinitions = new ColumnDefinitions("*,36,*"),
-            RowDefinitions = new RowDefinitions("Auto,8,164,8,Auto,8,Auto,4,Auto,*,Auto")
-        };
+            return;
+        }
 
-        AddText(layout, BusinessName, "Business Name", 0, 0, 26);
-        AddImage(layout, BusinessLogo, 0, 2);
-        AddText(layout, BusinessID, "Business ID", 0, 4, 13);
-
-        AddText(layout, SpecialName, "Special Name", 2, 0, 26);
-        AddImage(layout, SpecialLogo, 2, 2);
-        AddText(layout, SpecialID, "Special ID", 2, 4, 13);
-        AddText(layout, SpecialPriceLabel, "Prix", 2, 6, 13);
-
-        SpecialPrice.Minimum = 0;
-        SpecialPrice.Maximum = 100000;
-        SpecialPrice.Increment = 0.1m;
-        SpecialPrice.FormatString = "0.00";
-        SpecialPrice.Width = 120;
-        SpecialPrice.Height = 28;
-        Grid.SetColumn(SpecialPrice, 2);
-        Grid.SetRow(SpecialPrice, 8);
-        layout.Children.Add(SpecialPrice);
-
-        Button localTimeButton = new Button
-        {
-            Content = "Lire l'heure depuis le fichier",
-            Height = 36,
-            FontSize = 14,
-            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
-        };
-        localTimeButton.Click += ReadTime_button_click;
-
-        StackPanel timePanel = new StackPanel
-        {
-            Orientation = Avalonia.Layout.Orientation.Horizontal,
-            Spacing = 12,
-            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
-            Children = { localTimeButton }
-        };
-
-        MqttConnectButton.Content = "Se connecter et s'abonner";
-        MqttConnectButton.Height = 36;
-        MqttConnectButton.Click += ConnectMqtt_button_click;
-        MqttDisconnectButton.Content = "Déconnecter";
-        MqttDisconnectButton.Height = 36;
-        MqttDisconnectButton.IsEnabled = false;
-        MqttDisconnectButton.Click += DisconnectMqtt_button_click;
-
-        MqttStatusBanner.Padding = new Thickness(10, 6);
-        MqttStatusBanner.CornerRadius = new CornerRadius(4);
-        MqttStatusBanner.BorderThickness = new Thickness(1);
-        MqttStatusBanner.Child = MqttStatusMessage;
-        MqttStatusMessage.Bind(TextBlock.TextProperty, new Binding(nameof(MainWindowViewModel.ConnectionStatus)));
-        MqttStatusMessage.Foreground = Brushes.Black;
-        MqttStatusBanner.Background = new SolidColorBrush(Color.Parse("#E8E8E8"));
-        MqttStatusBanner.BorderBrush = new SolidColorBrush(Color.Parse("#CCCCCC"));
-
-        StackPanel mqttButtons = new StackPanel
-        {
-            Orientation = Avalonia.Layout.Orientation.Horizontal,
-            Spacing = 8,
-            Children = { MqttConnectButton, MqttDisconnectButton, MqttStatusBanner }
-        };
-        TextBlock coopStatusMessage = new TextBlock
-        {
-            Foreground = Brushes.Black,
-            FontSize = 13,
-            TextWrapping = TextWrapping.Wrap
-        };
-        coopStatusMessage.Bind(TextBlock.TextProperty, new Binding(nameof(MainWindowViewModel.CoopStatus)));
-
-        StackPanel timeAndMqttPanel = new StackPanel
-        {
-            Spacing = 8,
-            Children = { timePanel, mqttButtons, coopStatusMessage }
-        };
-        Grid.SetColumn(timeAndMqttPanel, 0);
-        Grid.SetRow(timeAndMqttPanel, 9);
-        Grid.SetColumnSpan(timeAndMqttPanel, 3);
-        layout.Children.Add(timeAndMqttPanel);
-        Closed += async (_, _) => await _viewModel.DisposeAsync();
-
-        Button exportButton = new Button
-        {
-            Content = "Export",
-            Width = 78,
-            Height = 40,
-            Padding = new Thickness(15, 10),
-            FontSize = 14,
-            FontWeight = FontWeight.SemiBold,
-            Background = Brushes.Gray,
-            Foreground = Brushes.White,
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(10),
-            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
-        };
-        exportButton.Click += Export_button_click;
-        Grid.SetColumn(exportButton, 1);
-        Grid.SetRow(exportButton, 0);
-        exportButton.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right;
-        exportButton.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center;
-        exportButton.Margin = new Thickness(12, 0, 0, 0);
-
-        StatusBanner.Height = 42;
-        StatusBanner.Padding = new Thickness(12, 8);
-        StatusBanner.CornerRadius = new CornerRadius(4);
-        StatusBanner.BorderThickness = new Thickness(1);
-        StatusBanner.IsVisible = false;
-        StatusMessage.TextWrapping = TextWrapping.Wrap;
-        StatusMessage.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center;
-        StatusMessage.FontSize = 12;
-        StatusBanner.Child = StatusMessage;
-
-        Grid footer = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto")
-        };
-        Grid.SetColumn(StatusBanner, 0);
-        footer.Children.Add(StatusBanner);
-        footer.Children.Add(exportButton);
-        Grid.SetRow(footer, 10);
-        Grid.SetColumnSpan(footer, 3);
-        layout.Children.Add(footer);
-
-        BackofficeContent.Content = new ScrollViewer
-        {
-            Content = layout,
-            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
-            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
-        };
-    }
-
-    private static void AddText(Grid grid, TextBlock textBlock, string text, int column, int row, double fontSize)
-    {
-        textBlock.Text = text;
-        textBlock.FontFamily = new FontFamily("Arial");
-        textBlock.FontSize = fontSize;
-        textBlock.Foreground = Brushes.Black;
-        Grid.SetColumn(textBlock, column);
-        Grid.SetRow(textBlock, row);
-        grid.Children.Add(textBlock);
-    }
-
-    private static void AddImage(Grid grid, Image image, int column, int row)
-    {
-        Border border = new Border
-        {
-            MaxWidth = 219,
-            Height = 164,
-            Background = new SolidColorBrush(Color.Parse("#E8E8E8")),
-            BorderBrush = new SolidColorBrush(Color.Parse("#CCCCCC")),
-            BorderThickness = new Thickness(1),
-            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left,
-            Child = image
-        };
-        image.Stretch = Stretch.Uniform;
-        Grid.SetColumn(border, column);
-        Grid.SetRow(border, row);
-        grid.Children.Add(border);
+        bool isOpen = status == "Ouvert";
+        ShopPillText.Text = status;
+        ShopPillArabic.Text = isOpen ? "مفتوح" : "مغلق";
+        ShopPill.Background = new SolidColorBrush(Color.Parse(isOpen ? "#2E9E6B" : "#B5483F"));
     }
 
     private void LoadData()
