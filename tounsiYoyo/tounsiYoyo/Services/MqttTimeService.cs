@@ -35,7 +35,7 @@ public sealed class MqttTimeService : IAsyncDisposable
     }
 
     /// <summary>Réponse de SERV-Coop à une commande.</summary>
-    public sealed record CoopReply(bool IsOk, string? Message);
+    public sealed record CoopReply(bool IsOk, string? Message, JsonElement? Args = null);
 
     public const string CoopNodeName = PublicKeys.CoopName;
 
@@ -308,7 +308,9 @@ public sealed class MqttTimeService : IAsyncDisposable
             }
 
             string? message = command.TryGetProperty("message", out JsonElement m) ? m.GetString() : null;
-            pending.Completion.TrySetResult(new CoopReply(status == "ok", message));
+            // Clone : args doit survivre à la libération du document.
+            JsonElement? replyArgs = command.TryGetProperty("args", out JsonElement a) ? a.Clone() : null;
+            pending.Completion.TrySetResult(new CoopReply(status == "ok", message, replyArgs));
         }
         catch (JsonException)
         {

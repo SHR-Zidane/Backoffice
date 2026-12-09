@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -46,6 +47,12 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty]
     private bool isConnected;
 
+    [ObservableProperty]
+    private string directoryStatus = "Annuaire : non chargé";
+
+    /// <summary>Annuaire des BP de la coopérative, une ligne par BP.</summary>
+    public ObservableCollection<string> CoopDirectory { get; } = new();
+
     public MainWindowViewModel(MqttTimeService mqttTimeService)
     {
         _mqttTimeService = mqttTimeService;
@@ -87,6 +94,119 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
         }
 
         await RegisterToCoopAsync();
+        await RefreshDirectoryAsync();
+    }
+
+    /// <summary>
+    /// Récupère l'annuaire auprès de la coopérative (getAll). L'appel allégé donne tout de suite l'état
+    /// ouvert / fermé et la spécialité de chaque BP ; l'appel complet ramène ensuite les bp entiers
+    /// (logos et images compris), validés contre le contrat bp.
+    /// </summary>
+    [RelayCommand]
+    private async Task RefreshDirectoryAsync()
+    {
+        if (!_mqttTimeService.IsConnected)
+        {
+            DirectoryStatus = "Annuaire : connectez-vous d'abord au broker.";
+            return;
+        }
+
+        string from = BusinessId;
+        string summary;
+        try
+        {
+            DirectoryStatus = "Annuaire : chargement…";
+            MqttTimeService.CoopReply light = await _mqttTimeService.SendCoopCommandAsync(
+                from,
+                "getAll",
+                new JsonObject { ["with"] = new JsonArray("status", "specialty.name", "specialty.price") },
+                CoopTimeout);
+            if (!light.IsOk)
+            {
+                DirectoryStatus = $"Annuaire : refusé par la coopérative ({light.Message})";
+                return;
+            }
+
+            CoopDirectory.Clear();
+            foreach (JsonElement bp in ReadBps(light))
+            {
+                if (FormatDirectoryEntry(bp) is string entry)
+                {
+                    CoopDirectory.Add(entry);
+                }
+            }
+
+            summary = $"Annuaire : {CoopDirectory.Count} BP, mis à jour à {DateTime.Now:HH:mm:ss}";
+            DirectoryStatus = summary + " — annuaire complet en cours…";
+        }
+        catch (Exception ex)
+        {
+            DirectoryStatus = $"Annuaire : échec ({ex.Message})";
+            return;
+        }
+
+        try
+        {
+            MqttTimeService.CoopReply full = await _mqttTimeService.SendCoopCommandAsync(
+                from, "getAll", new JsonObject(), CoopTimeout);
+            if (!full.IsOk)
+            {
+                DirectoryStatus = $"{summary} — annuaire complet refusé ({full.Message})";
+                return;
+            }
+
+            List<JsonElement> bps = ReadBps(full).ToList();
+            int valid = bps.Count(CoopContracts.IsBp);
+            DirectoryStatus = $"{summary} — annuaire complet reçu ({valid}/{bps.Count} bp conformes au contrat)";
+        }
+        catch (Exception ex)
+        {
+            DirectoryStatus = $"{summary} — annuaire complet indisponible ({ex.Message})";
+        }
+    }
+
+    private static IEnumerable<JsonElement> ReadBps(MqttTimeService.CoopReply reply)
+    {
+        if (reply.IsOk && reply.Args is JsonElement args
+            && args.TryGetProperty("bps", out JsonElement bps) && bps.ValueKind == JsonValueKind.Array)
+        {
+            return bps.EnumerateArray();
+        }
+
+        return [];
+    }
+
+    /// <summary>Ligne d'annuaire d'un bp allégé ; null si l'élément est illisible.</summary>
+    private static string? FormatDirectoryEntry(JsonElement bp)
+    {
+        if (bp.ValueKind != JsonValueKind.Object
+            || !bp.TryGetProperty("Id", out JsonElement id) || id.ValueKind != JsonValueKind.String
+            || !bp.TryGetProperty("Name", out JsonElement name) || name.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        string line = $"{id.GetString()} — {name.GetString()}";
+        if (bp.TryGetProperty("Special", out JsonElement special) && special.ValueKind == JsonValueKind.Object)
+        {
+            if (special.TryGetProperty("Name", out JsonElement specialName) && specialName.ValueKind == JsonValueKind.String)
+            {
+                line += $" — {specialName.GetString()}";
+            }
+
+            // Le prix du contrat est en centimes.
+            if (special.TryGetProperty("Price", out JsonElement price) && price.TryGetDecimal(out decimal cents))
+            {
+                line += $" ({(cents / 100m).ToString("0.00", CultureInfo.InvariantCulture)} CHF)";
+            }
+        }
+
+        if (bp.TryGetProperty("Status", out JsonElement status) && status.ValueKind == JsonValueKind.String)
+        {
+            line += status.GetString() == "open" ? " — ouverte" : " — fermée";
+        }
+
+        return line;
     }
 
     /// <summary>
@@ -189,6 +309,8 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
             _announcedIsOpen = null;
             _lastIsOpen = null;
             CoopStatus = "Coopérative : non enregistrée";
+            CoopDirectory.Clear();
+            DirectoryStatus = "Annuaire : non chargé";
 
             await _mqttTimeService.DisconnectAsync();
             ConnectionStatus = "Déconnecté du broker.";
