@@ -73,12 +73,25 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        // Sans clé privée, l'heure reste affichée mais rien ne peut être envoyé (tout message est signé).
+        try
+        {
+            _mqttTimeService.SigningKey?.Dispose();
+            _mqttTimeService.SigningKey = null;
+            _mqttTimeService.SigningKey = BpKeyStore.LoadPrivateKey(BusinessId);
+        }
+        catch (Exception ex)
+        {
+            CoopStatus = $"Coopérative : enregistrement impossible ({ex.Message})";
+            return;
+        }
+
         await RegisterToCoopAsync();
     }
 
     /// <summary>
-    /// Construit l'objet « bp » du contrat UMDD : champs en PascalCase, prix en centimes,
-    /// clé publique au format PEM.
+    /// Construit l'objet « bp » du contrat UMDD : champs en PascalCase, prix en centimes.
+    /// La clé publique n'en fait pas partie : elle est dans pubkeys/&lt;Id&gt;.pub.pem du dépôt UMDD.
     /// </summary>
     private static JsonObject BuildCoopBp(Business business)
     {
@@ -87,7 +100,6 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
             ["Id"] = business.ID,
             ["Name"] = business.Name,
             ["Logo"] = business.Logo,
-            ["PublicKey"] = BpKeyStore.GetPublicKeyPem(business.ID),
             ["Special"] = new JsonObject
             {
                 ["Id"] = business.special.ID,
@@ -195,12 +207,14 @@ public partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ShopStatus = OpeningHours.IsOpen(localDateTime) ? "Ouvert" : "Fermé";
     }
 
-    private void OnTimeReceived(DateTimeOffset dateTime)
+    private void OnTimeReceived(DateTimeOffset dateTime, bool certified)
     {
         Dispatcher.UIThread.Post(() =>
         {
             ShowDate(dateTime);
-            ConnectionStatus = "Heure synchronisée depuis le broker.";
+            ConnectionStatus = certified
+                ? "Heure synchronisée depuis le broker (signature de SERV-time vérifiée)."
+                : "Heure synchronisée depuis le broker (origine non certifiée : signature de SERV-time invérifiable).";
 
             bool isOpen = OpeningHours.IsOpen(dateTime.LocalDateTime);
             bool changed = _lastIsOpen is bool previous && previous != isOpen;

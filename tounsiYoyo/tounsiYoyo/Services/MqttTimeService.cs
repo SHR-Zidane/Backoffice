@@ -1,6 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
-using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -9,6 +9,7 @@ using System.Text.Unicode;
 using Json.Schema;
 using MQTTnet;
 using MQTTnet.Protocol;
+using Umdd.Security;
 
 namespace tounsiYoyo.Services;
 
@@ -27,12 +28,24 @@ public sealed class MqttTimeService : IAsyncDisposable
     // Requêtes envoyées à la coopérative en attente de réponse, indexées par l'id de leur enveloppe.
     private readonly ConcurrentDictionary<string, PendingCoopRequest> _pendingCoopRequests = new();
 
-    private sealed record PendingCoopRequest(string From, string Command, TaskCompletionSource<CoopReply> Completion);
+    private sealed record PendingCoopRequest(string From, string Command, TaskCompletionSource<CoopReply> Completion)
+    {
+        /// <summary>Vrai si une réponse à cette requête a été écartée faute de signature vérifiable.</summary>
+        public bool UnverifiedReplySeen { get; set; }
+    }
 
     /// <summary>Réponse de SERV-Coop à une commande.</summary>
     public sealed record CoopReply(bool IsOk, string? Message);
 
-    public const string CoopNodeName = "SERV-coop";
+    public const string CoopNodeName = PublicKeys.CoopName;
+
+    public const string TimeNodeName = "SERV-time";
+
+    /// <summary>Clé privée RSA de la BP : signe toutes les enveloppes émises (v2).</summary>
+    public RSA? SigningKey { get; set; }
+
+    /// <summary>Clés publiques des acteurs (dossier pubkeys) : vérifient les enveloppes reçues.</summary>
+    public PublicKeys PublicKeys { get; set; } = BpKeyStore.LocatePublicKeys();
 
     /// <summary>Préfixe du client id MQTT (l'Id de la BP) ; un guid est ajouté pour le rendre unique.</summary>
     public string ClientIdPrefix { get; set; } = "tounsiYoyo";
@@ -43,7 +56,8 @@ public sealed class MqttTimeService : IAsyncDisposable
         Encoder = JavaScriptEncoder.Create(UnicodeRanges.All),
     };
 
-    public event Action<DateTimeOffset>? TimeReceived;
+    /// <summary>Heure reçue du broker ; le booléen indique si la signature de SERV-time a pu être vérifiée.</summary>
+    public event Action<DateTimeOffset, bool>? TimeReceived;
     public event Action<string>? StatusChanged;
 
     public bool IsConnected => _client?.IsConnected == true;
@@ -145,21 +159,18 @@ public sealed class MqttTimeService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Construit un message de log au format attendu par SERV-Log
-    /// (même enveloppe que les messages du service de temps).
+    /// Construit un message de log au format attendu par SERV-Log : enveloppe v2 signée par la BP.
     /// </summary>
-    public static string BuildLogMessage(string from, DateTimeOffset timestamp, string level, string text)
+    public static string BuildLogMessage(string from, DateTimeOffset timestamp, string level, string text, RSA signingKey)
     {
-        return JsonSerializer.Serialize(new
-        {
-            v = 1,
-            id = Guid.NewGuid().ToString(),
-            from,
-            to = "*",
-            ts = timestamp.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
-            type = "log",
-            payload = new { level, text },
-        }, LogJsonOptions);
+        JsonObject payload = new() { ["level"] = level, ["text"] = text };
+        return Envelopes.Signed(from, "*", "log", payload, signingKey, timestamp).ToJsonString(LogJsonOptions);
+    }
+
+    private RSA RequireSigningKey()
+    {
+        return SigningKey
+            ?? throw new InvalidOperationException("Clé privée de la BP non chargée : impossible de signer le message.");
     }
 
     public async Task PublishLogAsync(string from, DateTimeOffset timestamp, string level, string text)
@@ -170,34 +181,38 @@ public sealed class MqttTimeService : IAsyncDisposable
             throw new InvalidOperationException("Client MQTT non connecté.");
         }
 
+        string json = BuildLogMessage(from, timestamp, level, text, RequireSigningKey());
+
+        // Tout message émis doit respecter les schémas.
+        using (JsonDocument document = JsonDocument.Parse(json))
+        {
+            if (!CoopContracts.IsEnvelope(document.RootElement)
+                || !CoopContracts.IsLog(document.RootElement.GetProperty("payload")))
+            {
+                throw new InvalidOperationException("Le log ne respecte pas les schémas envelope/log.");
+            }
+        }
+
         MqttApplicationMessage message = new MqttApplicationMessageBuilder()
             .WithTopic(_logTopic)
-            .WithPayload(BuildLogMessage(from, timestamp, level, text))
+            .WithPayload(json)
             .Build();
         await client.PublishAsync(message);
     }
 
     /// <summary>
-    /// Construit une commande pour SERV-Coop (enveloppe de type « command », statut « pending »).
+    /// Construit une commande pour SERV-Coop : enveloppe v2 de type « command », statut « pending »,
+    /// signée par la BP. L'id de l'enveloppe (généré) sert à relier la réponse à la requête.
     /// </summary>
-    public static string BuildCoopCommand(string id, string from, DateTimeOffset timestamp, string command, JsonObject args)
+    public static JsonObject BuildCoopCommand(string from, DateTimeOffset timestamp, string command, JsonObject args, RSA signingKey)
     {
-        JsonObject envelope = new()
+        JsonObject payload = new()
         {
-            ["v"] = 1,
-            ["id"] = id,
-            ["from"] = from,
-            ["to"] = CoopNodeName,
-            ["ts"] = timestamp.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
-            ["type"] = "command",
-            ["payload"] = new JsonObject
-            {
-                ["command"] = command,
-                ["status"] = "pending",
-                ["args"] = args,
-            },
+            ["command"] = command,
+            ["status"] = "pending",
+            ["args"] = args,
         };
-        return envelope.ToJsonString(LogJsonOptions);
+        return Envelopes.Signed(from, CoopNodeName, "command", payload, signingKey, timestamp);
     }
 
     /// <summary>
@@ -211,8 +226,9 @@ public sealed class MqttTimeService : IAsyncDisposable
             throw new InvalidOperationException("Client MQTT non connecté.");
         }
 
-        string id = Guid.NewGuid().ToString();
-        string json = BuildCoopCommand(id, from, DateTimeOffset.UtcNow, command, args);
+        JsonObject signed = BuildCoopCommand(from, DateTimeOffset.UtcNow, command, args, RequireSigningKey());
+        string id = signed["id"]!.GetValue<string>();
+        string json = signed.ToJsonString(LogJsonOptions);
 
         // Tout message émis doit respecter les schémas.
         using (JsonDocument document = JsonDocument.Parse(json))
@@ -225,7 +241,8 @@ public sealed class MqttTimeService : IAsyncDisposable
         }
 
         TaskCompletionSource<CoopReply> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingCoopRequests[id] = new PendingCoopRequest(from, command, completion);
+        PendingCoopRequest pending = new(from, command, completion);
+        _pendingCoopRequests[id] = pending;
         try
         {
             MqttApplicationMessage message = new MqttApplicationMessageBuilder()
@@ -238,7 +255,9 @@ public sealed class MqttTimeService : IAsyncDisposable
         }
         catch (TimeoutException)
         {
-            throw new TimeoutException($"Pas de réponse de la coopérative à « {command} ».");
+            throw new TimeoutException(pending.UnverifiedReplySeen
+                ? $"Réponse de la coopérative à « {command} » écartée : signature invérifiable (dossier pubkeys à jour ?)."
+                : $"Pas de réponse de la coopérative à « {command} ».");
         }
         finally
         {
@@ -281,6 +300,13 @@ public sealed class MqttTimeService : IAsyncDisposable
                 return;
             }
 
+            // Un message dont la signature ne peut pas être vérifiée n'est pas traité.
+            if (!PublicKeys.Verify(envelope))
+            {
+                pending.UnverifiedReplySeen = true;
+                return;
+            }
+
             string? message = command.TryGetProperty("message", out JsonElement m) ? m.GetString() : null;
             pending.Completion.TrySetResult(new CoopReply(status == "ok", message));
         }
@@ -309,9 +335,23 @@ public sealed class MqttTimeService : IAsyncDisposable
                 return Task.CompletedTask;
             }
 
+            // SERV-Time publie chaque seconde une enveloppe v1 (non signée) et une v2 (signée) :
+            // seule la v2 émise par SERV-time est traitée.
+            if (!json.TryGetProperty("v", out JsonElement version)
+                || !version.TryGetInt32(out int v) || v != Envelopes.Version
+                || !json.TryGetProperty("from", out JsonElement sender)
+                || !string.Equals(sender.GetString(), TimeNodeName, StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.CompletedTask;
+            }
+
+            // Transition : une heure dont la signature n'est pas vérifiable avec pubkeys/SERV-time.pub.pem
+            // reste utilisée (comme l'était la v1), mais elle est signalée comme non certifiée.
+            bool certified = PublicKeys.Verify(json);
+
             long unixTimestamp = json.GetProperty("payload").GetProperty("timestamp").GetInt64();
             DateTimeOffset dateTime = DateTimeOffset.FromUnixTimeSeconds(unixTimestamp);
-            TimeReceived?.Invoke(dateTime);
+            TimeReceived?.Invoke(dateTime, certified);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentOutOfRangeException)
         {

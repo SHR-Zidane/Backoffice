@@ -1,81 +1,75 @@
-using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
+using Umdd.Security;
 
 namespace tounsiYoyo.Services;
 
 /// <summary>
-/// Clé publique ed25519 de la BP. La paire est générée avec ssh-keygen et conservée dans le
-/// dossier de données de l'utilisateur (hors du dépôt git) ; seule la clé publique est lue ici.
+/// Clés de signature de la BP (enveloppe v2, RSA).
+/// La clé privée reste dans le dossier de données de l'utilisateur (hors du dépôt git) ; la clé publique
+/// correspondante est publiée dans le dossier pubkeys du dépôt UMDD (COM-xxxx.pub.pem).
 /// </summary>
 public static class BpKeyStore
 {
-    private const string KeyType = "ssh-ed25519";
+    private const string PubkeysFolderName = "pubkeys";
 
-    // En-tête DER d'un SubjectPublicKeyInfo ed25519 (OID 1.3.101.112), suivi des 32 octets de la clé.
-    private static readonly byte[] Ed25519SpkiPrefix =
-        [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00];
-
-    /// <summary>Chemin du fichier de clé publique au format OpenSSH (« ssh-ed25519 AAAA… commentaire »).</summary>
-    public static string GetPublicKeyPath(string bpId)
+    /// <summary>Chemin de la clé privée RSA (PEM, PKCS#8) ; modifiable avec BP_PRIVATE_KEY_PATH.</summary>
+    public static string GetPrivateKeyPath(string bpId)
     {
-        return Environment.GetEnvironmentVariable("BP_PUBLIC_KEY_PATH")
+        return Environment.GetEnvironmentVariable("BP_PRIVATE_KEY_PATH")
             ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "tounsiYoyo",
-                $"{bpId}_ed25519.pub");
+                $"{bpId}.private.pem");
+    }
+
+    /// <summary>Lit la clé privée RSA de la BP, utilisée pour signer tout ce qu'elle envoie.</summary>
+    public static RSA LoadPrivateKey(string bpId)
+    {
+        string path = GetPrivateKeyPath(bpId);
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException(
+                $"clé privée introuvable : {path} (à générer avec « openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 »)",
+                path);
+        }
+
+        RSA key = RSA.Create();
+        try
+        {
+            key.ImportFromPem(File.ReadAllText(path));
+            return key;
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            key.Dispose();
+            throw new FormatException($"clé privée illisible : {path} (clé RSA au format PEM attendue)", ex);
+        }
     }
 
     /// <summary>
-    /// Retourne la clé publique de la BP au format PEM (SubjectPublicKeyInfo) attendu par le contrat bp.
+    /// Clés publiques des acteurs (copie du dossier pubkeys du dépôt UMDD) : dossier de PUBKEYS_DIR,
+    /// sinon le premier dossier pubkeys trouvé en remontant depuis le dossier courant ou celui de l'application.
     /// </summary>
-    public static string GetPublicKeyPem(string bpId)
+    public static PublicKeys LocatePublicKeys()
     {
-        string path = GetPublicKeyPath(bpId);
-        if (!File.Exists(path))
+        string? configured = Environment.GetEnvironmentVariable(PublicKeys.DirectoryVariable);
+        if (!string.IsNullOrWhiteSpace(configured))
         {
-            throw new FileNotFoundException($"clé publique introuvable : {path}", path);
+            return new PublicKeys(configured.Trim());
         }
 
-        return OpenSshToPem(File.ReadAllText(path));
-    }
-
-    /// <summary>Convertit une clé publique OpenSSH ed25519 en PEM « BEGIN PUBLIC KEY ».</summary>
-    public static string OpenSshToPem(string openSshPublicKey)
-    {
-        string[] parts = openSshPublicKey.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 2 || parts[0] != KeyType)
+        foreach (string start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
         {
-            throw new FormatException($"clé publique invalide : le format attendu est « {KeyType} AAAA… ».");
+            for (DirectoryInfo? dir = new(start); dir is not null; dir = dir.Parent)
+            {
+                string candidate = Path.Combine(dir.FullName, PubkeysFolderName);
+                if (Directory.Exists(candidate))
+                {
+                    return new PublicKeys(candidate);
+                }
+            }
         }
 
-        // Contenu : [longueur][« ssh-ed25519 »][longueur = 32][clé], longueurs sur 4 octets gros-boutistes.
-        ReadOnlySpan<byte> blob = Convert.FromBase64String(parts[1]);
-        ReadOnlySpan<byte> type = ReadField(ref blob);
-        ReadOnlySpan<byte> key = ReadField(ref blob);
-        if (!type.SequenceEqual(Encoding.ASCII.GetBytes(KeyType)) || key.Length != 32 || !blob.IsEmpty)
-        {
-            throw new FormatException("clé publique invalide : ce n'est pas une clé ed25519.");
-        }
-
-        return PemEncoding.WriteString("PUBLIC KEY", [.. Ed25519SpkiPrefix, .. key]);
-    }
-
-    private static ReadOnlySpan<byte> ReadField(ref ReadOnlySpan<byte> data)
-    {
-        if (data.Length < 4)
-        {
-            throw new FormatException("clé publique invalide : données tronquées.");
-        }
-
-        int length = (int)BinaryPrimitives.ReadUInt32BigEndian(data);
-        if (length < 0 || length > data.Length - 4)
-        {
-            throw new FormatException("clé publique invalide : données tronquées.");
-        }
-
-        ReadOnlySpan<byte> field = data.Slice(4, length);
-        data = data[(4 + length)..];
-        return field;
+        return new PublicKeys(PubkeysFolderName);
     }
 }

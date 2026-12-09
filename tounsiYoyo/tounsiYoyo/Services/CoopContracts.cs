@@ -20,10 +20,13 @@ public static class CoopContracts
     private static readonly JsonSchema Bp = Load("bp.schema.json");
     private static readonly JsonSchema Envelope = Load("envelope.schema.json");
     private static readonly JsonSchema Command = Load("command.schema.json");
+    private static readonly JsonSchema Log = Load("log.schema.json");
 
     public static bool IsEnvelope(JsonElement element) => Envelope.Evaluate(element, Options).IsValid;
 
     public static bool IsCommand(JsonElement element) => Command.Evaluate(element, Options).IsValid;
+
+    public static bool IsLog(JsonElement element) => Log.Evaluate(element, Options).IsValid;
 
     public static bool IsBp(JsonElement element) => Bp.Evaluate(element, Options).IsValid;
 
