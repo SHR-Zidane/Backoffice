@@ -15,7 +15,8 @@
   "additionalProperties": true,
   "properties": {
     "v": {
-      "const": 1
+      "enum": [1, 2],
+      "description": "version du protocole : 2 = enveloppe signée (sig) ; 1 = ancienne enveloppe, jamais signée, tolérée pendant la transition"
     },
     "id": {
       "type": "string",
@@ -46,6 +47,17 @@
     },
     "payload": {
       "type": "object"
+    },
+    "sig": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "v2 : signature de l'émetteur, en base64. RSA PKCS#1 v1.5 SHA-256 sur l'enveloppe entière sans sig, en JSON canonique (RFC 8785) encodé en UTF-8"
     }
-  }
+  },
+  "if": {
+    "$comment": "v2 : sig obligatoire, sans exception",
+    "properties": { "v": { "const": 2 } },
+    "required": ["v"]
+  },
+  "then": { "required": ["sig"] }
 }

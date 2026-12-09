@@ -7,7 +7,6 @@
     "Id",
     "Name",
     "Logo",
-    "PublicKey",
     "Special"
   ],
   "additionalProperties": true,
@@ -23,11 +22,6 @@
     },
     "Logo": {
       "$ref": "image"
-    },
-    "PublicKey": {
-      "type": "string",
-      "pattern": "^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\\s]+-----END PUBLIC KEY-----\\s*$",
-      "description": "clé publique de la BP, au format PEM (SubjectPublicKeyInfo)"
     },
     "Special": {
       "$ref": "specialty"
